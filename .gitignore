@@ -11,6 +11,9 @@ secrets/
 # NYU-related output
 nyu_opportunities.json
 nyu_opportunities.csv
+job_applications.csv
+job_applications.json
+
 
 # Second account (credentials1) – code and all outputs
 job_application_tracker_account2.py

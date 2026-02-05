@@ -25,26 +25,25 @@ class JobApplicationTracker:
     def __init__(self):
         self.service = None
         self.applications = []
-        self.nyu_opportunities = []
-
+        
     def authenticate(self, credentials_file='credentials.json', token_file='token.pickle'):
         """Authenticate with Gmail API. Use credentials1.json + token1.pickle for second account."""
         creds = None
-
+        
         if os.path.exists(token_file):
             with open(token_file, 'rb') as token:
                 creds = pickle.load(token)
-
+        
         if not creds or not creds.valid:
             if creds and creds.expired and creds.refresh_token:
                 creds.refresh(Request())
             else:
                 flow = InstalledAppFlow.from_client_secrets_file(credentials_file, SCOPES)
                 creds = flow.run_local_server(port=0)
-
+            
             with open(token_file, 'wb') as token:
                 pickle.dump(creds, token)
-
+        
         self.service = build('gmail', 'v1', credentials=creds)
         print(f"✓ Successfully authenticated with Gmail API ({credentials_file})")
     
@@ -294,50 +293,7 @@ class JobApplicationTracker:
         query = f"({subject_query}) OR ({sender_query}) {exclusion_query} {date_filter}"
         
         return query
-
-    def build_nyu_opportunities_query(self, days_back=90, older_than_days=None):
-        """
-        Build Gmail search query for NYU-related opportunities: research, graduate assistant,
-        teaching assistant, fellowships (not general job applications).
-        """
-        if older_than_days is not None:
-            date_filter = f"older_than:{older_than_days}d newer_than:{days_back}d"
-        else:
-            date_filter = f"newer_than:{days_back}d"
-
-        # NYU: from @nyu.edu or subject contains NYU
-        nyu_part = "(from:nyu.edu OR subject:nyu)"
-
-        # Opportunity types (research, grad assistant, TA, fellowship, etc.)
-        opportunity_patterns = [
-            "research",
-            "graduate assistant",
-            "grad assistant",
-            "teaching assistant",
-            "research assistant",
-            "fellowship",
-            "GA position",
-            "TA position",
-            "RA position",
-            "graduate fellowship",
-            "research opportunity",
-            "assistantship",
-            "GRA",
-            "graduate research",
-        ]
-        opp_query = " OR ".join([f'subject:"{p}"' for p in opportunity_patterns])
-
-        # Exclude job alerts, OTP, marketing
-        exclusion_patterns = [
-            "job alert", "OTP", "verification code", "newsletter",
-            "profile view", "viewed your profile",
-        ]
-        exclusion_query = " ".join([f'-subject:"{p}"' for p in exclusion_patterns])
-
-        # (NYU-related) AND (opportunity type) AND date
-        query = f"({nyu_part}) ({opp_query}) {exclusion_query} {date_filter}"
-        return query
-
+    
     def get_message_details(self, msg_id):
         """Get detailed information about a message"""
         try:
@@ -373,7 +329,7 @@ class JobApplicationTracker:
                 'company': company,
                 'job_title': job_title,
                 'snippet': message.get('snippet', ''),
-                'body_preview': body[:500] if body else ''
+                'body_preview': body[:1000] if body else ''
             }
         except Exception as e:
             print(f"Error getting message {msg_id}: {e}")
@@ -641,44 +597,7 @@ class JobApplicationTracker:
             score += 20
             
         return min(score, 100)
-
-    def score_nyu_opportunity(self, message_details):
-        """
-        Score how likely this email is an NYU research / graduate assistant / TA opportunity
-        (not general job applications). Requires NYU + opportunity-type keywords.
-        """
-        score = 0
-        subject = message_details['subject'].lower()
-        from_email = message_details['from'].lower()
-        body = message_details['body_preview'].lower()
-        text = f"{subject} {from_email} {body}"
-
-        # Must be NYU-related
-        if 'nyu.edu' not in from_email and 'nyu' not in subject and 'nyu' not in body:
-            return 0
-
-        score += 30  # NYU present
-
-        # Opportunity-type keywords (research, grad assistant, TA, fellowship, etc.)
-        opportunity_keywords = [
-            'research', 'graduate assistant', 'grad assistant', 'teaching assistant',
-            'research assistant', 'fellowship', 'ga position', 'ta position', 'ra position',
-            'assistantship', 'graduate research', 'gra ', 'opportunity',
-        ]
-        for kw in opportunity_keywords:
-            if kw in text:
-                score += 25
-                break
-
-        # Exclude generic job-application confirmations (we want research/GA/TA, not "thank you for applying")
-        if 'thank you for applying' in text and 'research' not in text and 'assistant' not in text:
-            score -= 20
-        if 'job application' in text or 'application received' in text:
-            if 'research' not in text and 'assistant' not in text and 'fellowship' not in text:
-                score -= 15
-
-        return min(max(score, 0), 100)
-
+    
     def search_applications(self, days_back=90, min_confidence=30, num_date_windows=3):
         """Search for job application emails. Uses multiple date-range requests to cover older mail."""
         # 2 or 3 date windows to cover older mail (e.g. 0-90d, 90-180d, 180-270d)
@@ -721,113 +640,52 @@ class JobApplicationTracker:
             if not messages:
                 print("No job application emails found.")
                 return []
-            
+
             print(f"Found {len(messages)} potential matches. Analyzing...\n")
-            
+
             for i, msg in enumerate(messages, 1):
                 print(f"Processing {i}/{len(messages)}...", end='\r')
                 details = self.get_message_details(msg['id'])
-                
+
                 if details:
                     confidence = self.is_automated_reply(details)
                     details['confidence_score'] = confidence
-                    
+
                     if confidence >= min_confidence:
                         self.applications.append(details)
-            
+
             print(f"\n✓ Found {len(self.applications)} job applications (confidence >= {min_confidence}%)\n")
-            
             return self.applications
-            
+
         except Exception as e:
             print(f"Error searching emails: {e}")
             return []
-
-    def search_nyu_opportunities(self, days_back=90, min_confidence=30, num_date_windows=3):
-        """Search for NYU research / graduate assistant / TA opportunities (same multi-window + pagination)."""
-        windows = [(days_back, None)]
-        if num_date_windows >= 2:
-            windows.append((days_back * 2, days_back))
-        if num_date_windows >= 3:
-            windows.append((days_back * 3, days_back * 2))
-
-        all_message_ids = set()
-        messages = []
-
-        try:
-            for end_days, start_days in windows:
-                query = self.build_nyu_opportunities_query(days_back=end_days, older_than_days=start_days)
-                if start_days is None:
-                    label = f"last {end_days} days"
-                else:
-                    label = f"{start_days}-{end_days} days ago"
-                print(f"\n🔍 [NYU] Searching {label}...")
-                print(f"Query: {query[:180]}...\n")
-
-                page_token = None
-                while True:
-                    results = self.service.users().messages().list(
-                        userId='me',
-                        q=query,
-                        maxResults=500,
-                        pageToken=page_token
-                    ).execute()
-                    batch = results.get('messages', [])
-                    for msg in batch:
-                        if msg['id'] not in all_message_ids:
-                            all_message_ids.add(msg['id'])
-                            messages.append(msg)
-                    page_token = results.get('nextPageToken')
-                    if not page_token:
-                        break
-
-            if not messages:
-                print("No NYU opportunity emails found.")
-                return []
-
-            print(f"Found {len(messages)} potential NYU matches. Analyzing...\n")
-
-            for i, msg in enumerate(messages, 1):
-                print(f"Processing {i}/{len(messages)}...", end='\r')
-                details = self.get_message_details(msg['id'])
-
-                if details:
-                    confidence = self.score_nyu_opportunity(details)
-                    details['confidence_score'] = confidence
-
-                    if confidence >= min_confidence:
-                        self.nyu_opportunities.append(details)
-
-            print(f"\n✓ Found {len(self.nyu_opportunities)} NYU opportunities (confidence >= {min_confidence}%)\n")
-            return self.nyu_opportunities
-
-        except Exception as e:
-            print(f"Error searching NYU emails: {e}")
-            return []
-
-    def generate_report(self, output_format='console', applications=None, file_base='job_applications', title='JOB APPLICATION TRACKER'):
-        """Generate a report. Use applications= and file_base= for NYU (e.g. nyu_opportunities, 'nyu_opportunities')."""
-        apps = applications if applications is not None else self.applications
-        if not apps:
+    
+    def generate_report(self, output_format='console', title='JOB APPLICATION TRACKER', file_base='job_applications'):
+        """Generate a report of job applications"""
+        if not self.applications:
             print("No applications to report.")
             return
-
+        
         # Sort by date (most recent first)
-        sorted_apps = sorted(apps, key=lambda x: x['date'], reverse=True)
-
+        sorted_apps = sorted(self.applications, 
+                           key=lambda x: x['date'], 
+                           reverse=True)
+        
         if output_format == 'console':
             print("=" * 80)
             print(f"{title} - SUMMARY")
             print("=" * 80)
-            print(f"Total Found: {len(sorted_apps)}\n")
-
+            print(f"Total Applications Found: {len(sorted_apps)}\n")
+            
+            # Group by company
             by_company = defaultdict(list)
             for app in sorted_apps:
                 by_company[app['company']].append(app)
-
-            print(f"Companies / Sources: {len(by_company)}")
+            
+            print(f"Companies Applied To: {len(by_company)}")
             print("-" * 80)
-
+            
             for i, app in enumerate(sorted_apps, 1):
                 print(f"\n{i}. {app['job_title']} at {app['company']}")
                 print(f"   Date: {app['date']}")
@@ -835,18 +693,18 @@ class JobApplicationTracker:
                 print(f"   Subject: {app['subject']}")
                 print(f"   Confidence: {app['confidence_score']}%")
                 print(f"   Preview: {app['snippet'][:100]}...")
-
+            
             print("\n" + "=" * 80)
             print("\nCompany Breakdown:")
             print("-" * 80)
-            for company, company_apps in sorted(by_company.items(), key=lambda x: len(x[1]), reverse=True):
-                print(f"{company}: {len(company_apps)} application(s)")
-
+            for company, apps in sorted(by_company.items(), key=lambda x: len(x[1]), reverse=True):
+                print(f"{company}: {len(apps)} application(s)")
+        
         elif output_format == 'json':
             with open(f'{file_base}.json', 'w') as f:
                 json.dump(sorted_apps, f, indent=2)
             print(f"✓ Saved report to {file_base}.json")
-
+        
         elif output_format == 'csv':
             import csv
             with open(f'{file_base}.csv', 'w', newline='', encoding='utf-8') as f:
@@ -864,83 +722,24 @@ class JobApplicationTracker:
             print(f"✓ Saved report to {file_base}.csv")
 
 
-def build_combined_list(applications, nyu_opportunities, account1_label='credentials', account2_label='credentials1'):
-    """Merge job applications and NYU opportunities into one list with source_type and source_account."""
-    combined = []
-    for app in (applications or []):
-        row = dict(app)
-        row['source_type'] = 'Job Application'
-        row['source_account'] = account1_label
-        combined.append(row)
-    for app in (nyu_opportunities or []):
-        row = dict(app)
-        row['source_type'] = 'NYU Opportunity'
-        row['source_account'] = account2_label
-        combined.append(row)
-    return sorted(combined, key=lambda x: x['date'], reverse=True)
-
-
-def generate_combined_report(applications, nyu_opportunities, file_base='all_applications'):
-    """Write one combined CSV and JSON, then print insights (by account, by sender email)."""
-    import csv
-    combined = build_combined_list(applications, nyu_opportunities)
-    if not combined:
-        print("No applications to combine.")
-        return
-
-    # Write combined JSON
-    with open(f'{file_base}.json', 'w') as f:
-        json.dump(combined, f, indent=2)
-    print(f"✓ Saved combined report to {file_base}.json")
-
-    # Write combined CSV
-    fieldnames = ['date', 'company', 'job_title', 'from', 'subject', 'confidence_score', 'source_type', 'source_account']
-    with open(f'{file_base}.csv', 'w', newline='', encoding='utf-8') as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction='ignore')
-        writer.writeheader()
-        for app in combined:
-            row = {k: app.get(k, '') for k in fieldnames}
-            writer.writerow(row)
-    print(f"✓ Saved combined report to {file_base}.csv")
-
-    # ---- Insights ----
-    print("\n" + "=" * 80)
-    print("INSIGHTS")
-    print("=" * 80)
-
-    # Total applications from each account (your email / inbox)
-    by_account = defaultdict(int)
-    for app in combined:
-        by_account[app['source_account']] += 1
-    print("\nTotal applications per inbox (source account):")
-    print("-" * 40)
-    for account, count in sorted(by_account.items(), key=lambda x: -x[1]):
-        print(f"  {account}: {count}")
-
-    # Total applications from each sender email (company/recruiter "from")
-    by_sender = defaultdict(int)
-    for app in combined:
-        by_sender[app['from']] += 1
-    print("\nTotal applications from each sender (company/email):")
-    print("-" * 40)
-    for sender, count in sorted(by_sender.items(), key=lambda x: -x[1]):
-        # Truncate long sender for display
-        display = sender[:60] + "..." if len(sender) > 60 else sender
-        print(f"  {count:4d}  {display}")
-    print("=" * 80 + "\n")
-
-
 def main():
-    """Run job application tracker for account 1 (credentials.json). Saves to job_applications.*"""
+    """Main function to run the tracker"""
     tracker = JobApplicationTracker()
-    tracker.authenticate(credentials_file='credentials.json', token_file='token.pickle')
-
+    
+    # Authenticate
+    tracker.authenticate()
+    
+    # Search for applications (last 90 days, minimum 50% confidence, 3 date windows)
     applications = tracker.search_applications(days_back=90, min_confidence=50, num_date_windows=3)
-    tracker.generate_report(output_format='console', title='JOB APPLICATION TRACKER')
+    
+    # Generate report
+    tracker.generate_report(output_format='console')
+    
+    # Also save as JSON and CSV
     if applications:
-        tracker.generate_report(output_format='json', file_base='job_applications')
-        tracker.generate_report(output_format='csv', file_base='job_applications')
-        print("\n✓ Job reports saved to job_applications.json and job_applications.csv")
+        tracker.generate_report(output_format='json')
+        tracker.generate_report(output_format='csv')
+        print("\n✓ Reports saved to job_applications.json and job_applications.csv")
 
 
 if __name__ == "__main__":
